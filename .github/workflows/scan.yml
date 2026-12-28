@@ -1,5 +1,5 @@
 name: lead-monitor
-# Each run checks Kleinanzeigen every ~15 minutes for about 5h40m, then starts
+# Each run checks Kleinanzeigen every ~2 minutes for about 5h20m, then starts
 # its own successor, so the monitor runs around the clock. The cron is only a
 # backup that restarts the chain if it breaks. To stop it: disable the workflow
 # AND cancel the running run.
@@ -20,6 +20,7 @@ concurrency:
 
 env:
   GH_REPO: ${{ github.repository }}
+  TZ: Europe/Berlin   # the ads show German time
 
 jobs:
   check:
@@ -46,8 +47,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: echo "private=$(gh api "repos/$GH_REPO" --jq .private)" >> "$GITHUB_OUTPUT"
 
-      # The first check must succeed. Later on, single failures are tolerated,
-      # but four in a row stop the run so that GitHub reports it.
+      # Every 7th check goes through all searches, the others read one page.
+      # The first check must succeed. Later on, failures are tolerated: exit code
+      # 3 means blocked, so only try every 15 minutes until it works again. After
+      # an hour of any other failure the run stops so that GitHub reports it.
       - name: Search Kleinanzeigen
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -57,15 +60,18 @@ jobs:
           python monitor.py
           if [ "$PRIVATE" != "false" ]; then exit 0; fi
           end=$((SECONDS + 320 * 60))
-          failures=0
+          count=0 pause=2 down=0
           while [ "$SECONDS" -lt "$end" ]; do
-            sleep $((840 + RANDOM % 120))
-            if python monitor.py; then
-              failures=0
-            else
-              failures=$((failures + 1))
-              if [ "$failures" -ge 4 ]; then exit 1; fi
-            fi
+            sleep $((pause * 60 - 10 + RANDOM % 20))
+            count=$((count + 1)) mode=quick code=0
+            if [ $((count % 7)) -eq 0 ]; then mode=full; fi
+            python monitor.py "$mode" || code=$?
+            pause=2
+            case "$code" in
+              0) down=0 ;;
+              3) pause=15; echo "::warning::Kleinanzeigen blocked us, next try in 15 minutes" ;;
+              *) down=$((down + pause)); if [ "$down" -ge 60 ]; then exit 1; fi ;;
+            esac
           done
 
       - name: Save seen ads

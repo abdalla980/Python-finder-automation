@@ -1,7 +1,9 @@
 """Searches Kleinanzeigen for people who need SEO or website help
 and sends new matches to Telegram.
 
-Each run does one check. Searches and filters live in filters.toml.
+Each run does one check: "python monitor.py" goes through all searches,
+"python monitor.py quick" only reads the page where most leads appear.
+Searches and filters live in filters.toml.
 Without Telegram settings it only prints the matches.
 """
 import os
@@ -11,7 +13,7 @@ import sqlite3
 import sys
 import time
 import tomllib
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,30 +31,40 @@ HEADERS = {
 CONFIG = tomllib.loads((BASE_DIR / "filters.toml").read_text(encoding="utf-8"))
 TOPICS = re.compile("|".join(CONFIG["topics"]))
 EXCLUDE = re.compile("|".join(CONFIG["exclude"]))
+EXCLUDE_FULL_TEXT = re.compile("|".join(CONFIG["exclude_full_text"]))
+
+BLOCKED = 3  # exit code: the site refused us or changed, so pause for longer
 
 
 # --- Reading the search pages ------------------------------------------------
-def fetch(query):
-    """Newest wanted ads ("Gesuche") for one search term, all of Germany."""
-    url = f"{SITE}/s-anzeige:gesuche/{quote(query.replace(' ', '-'))}/k0?sortingField=SORTING_DATE"
-    response = requests.get(url, headers=HEADERS, timeout=20)
-    response.raise_for_status()
+def pages(quick):
+    """Pages with the newest wanted ads ("Gesuche"), all of Germany."""
+    if quick:
+        return [CONFIG["quick_page"]]
+    return [f"/s-anzeige:gesuche/{quote(query.replace(' ', '-'))}/k0?sortingField=SORTING_DATE"
+            for query in CONFIG["searches"]]
+
+
+def fetch(path):
     time.sleep(random.uniform(2, 3))  # go easy on the site
-    return response.text
+    response = requests.get(SITE + path, headers=HEADERS, timeout=20)
+    response.raise_for_status()
+    return response
 
 
-def parse_date(text, today):
-    if text.startswith("Heute"):
-        return today
-    if text.startswith("Gestern"):
-        return today - timedelta(days=1)
+def parse_posted(text, now):
+    """Reads "Heute, 13:59", "Gestern, 18:16" and "24.12.2026"."""
+    recent = re.fullmatch(r"(Heute|Gestern), (\d\d):(\d\d)", text)
+    if recent:
+        day = now - timedelta(days=recent[1] == "Gestern")
+        return day.replace(hour=int(recent[2]), minute=int(recent[3]), second=0, microsecond=0)
     try:
-        return datetime.strptime(text, "%d.%m.%Y").date()
+        return datetime.strptime(text, "%d.%m.%Y")
     except ValueError:
         return None
 
 
-def parse_page(html, today):
+def parse_page(html, now):
     ads = []
     for card in BeautifulSoup(html, "html.parser").select("article[data-adid]"):
         title, href = card.find("h3"), card.get("data-href")
@@ -67,12 +79,30 @@ def parse_page(html, today):
             "desc": paragraphs[0] if paragraphs else "",
             "price": paragraphs[1] if len(paragraphs) > 2 else "",
             "location": next((s for s in spans if re.match(r"\d{5}\b", s)), ""),
-            "posted": next((d for d in (parse_date(s, today) for s in spans) if d), None),
+            "posted": next((d for d in (parse_posted(s, now) for s in spans) if d), None),
             "category": int(category[1]) if category else None,
             "wanted": "Gesuch" in spans,
             "link": SITE + href,
         })
     return ads
+
+
+def read_ad(ad, get):
+    """Full text of an ad, "" if it cannot be read, None if the ad is gone."""
+    try:
+        response = get(ad["link"].removeprefix(SITE))
+    except requests.RequestException as error:
+        print(f"Ad {ad['id']} not readable: {error}")
+        return None if status(error) in (404, 410) else ""
+    if ad["id"] not in response.url:  # missing ads redirect to a category list
+        return None
+    page = BeautifulSoup(response.text, "html.parser")
+    return " ".join(part.get_text(" ", strip=True)
+                    for part in page.select("#viewad-details, #viewad-description-text"))
+
+
+def status(error):
+    return getattr(error.response, "status_code", None)
 
 
 # --- Filtering ---------------------------------------------------------------
@@ -83,13 +113,19 @@ def normalise(text):
     return text
 
 
-def is_lead(ad, today):
+def is_lead(ad, now):
     if not ad["wanted"] or ad["category"] in CONFIG["skip_categories"]:
         return False
-    if ad["posted"] and (today - ad["posted"]).days > CONFIG["max_age_days"]:
+    if now - ad["posted"] > timedelta(hours=CONFIG["max_age_hours"]):
         return False
     text = normalise(f"{ad['title']} {ad['desc']}")
     return bool(TOPICS.search(text)) and not EXCLUDE.search(text)
+
+
+def unwanted(full_text):
+    """The words that show an offer or a job in the full ad text, else None."""
+    match = EXCLUDE_FULL_TEXT.search(normalise(full_text))
+    return match and match[0]
 
 
 # --- Storage and Telegram ----------------------------------------------------
@@ -99,10 +135,12 @@ def open_db(path):
     return db
 
 
-def format_message(ad):
-    facts = [ad["location"], ad["price"], ad["posted"] and ad["posted"].strftime("%d.%m.%Y")]
+def format_message(ad, now):
+    minutes = max(0, int((now - ad["posted"]).total_seconds() // 60))
+    age = f"vor {minutes} Min." if minutes < 60 else f"vor {minutes // 60} Std."
+    facts = [ad["location"], ad["price"]]
     return "\n\n".join(filter(None, [
-        f"🎯 {ad['title']}", ad["desc"], " · ".join(filter(None, facts)), ad["link"]]))
+        f"🎯 {ad['title']} · {age}", ad["desc"], " · ".join(filter(None, facts)), ad["link"]]))
 
 
 def send_telegram(token, chat_id, text):
@@ -118,25 +156,36 @@ def send_telegram(token, chat_id, text):
 
 
 # --- Main --------------------------------------------------------------------
-def check(db, searches, fetch, send, today):
-    found, sent = 0, 0
-    for query in searches:
+def check(db, paths, get, send, clock):
+    found, sent, blocked = 0, 0, False
+    for path in paths:
         try:
-            ads = parse_page(fetch(query), today)
+            html = get(path).text
         except requests.RequestException as error:
-            print(f"Search '{query}' failed: {error}")
+            print(f"Page failed: {error}")
+            blocked = blocked or status(error) in (403, 429)
             continue
+        now = clock()  # after loading, or "Heute" may mean the wrong day at midnight
+        # Paid top ads show no time. Their normal copy further down does.
+        ads = [ad for ad in parse_page(html, now) if ad["posted"]]
         found += len(ads)
+        blocked = blocked or not ads
         for ad in ads:
             if db.execute("SELECT 1 FROM seen WHERE ad_id = ?", (ad["id"],)).fetchone():
                 continue
-            if is_lead(ad, today):
-                send(format_message(ad))
-                sent += 1
+            if is_lead(ad, now):
+                full_text = read_ad(ad, get)
+                reason = "ad is gone" if full_text is None else unwanted(full_text)
+                if reason:
+                    print(f"Dropped {ad['id']} '{ad['title']}': {reason}")
+                else:
+                    send(format_message(ad, now))
+                    sent += 1
             db.execute("INSERT INTO seen VALUES (?, ?)", (ad["id"], int(time.time())))
             db.commit()
     if not found:
-        raise SystemExit("No ads found in any search: blocked, or the page layout changed.")
+        print("No ads found: " + ("blocked, or the page layout changed." if blocked else "site not reachable."))
+        raise SystemExit(BLOCKED if blocked else 1)
     print(f"{found} ads checked, {sent} new leads sent")
 
 
@@ -154,7 +203,7 @@ def main():
             print(f"{text}\n{'-' * 40}")
     db = open_db(BASE_DIR / "seen_ads.db")
     try:
-        check(db, CONFIG["searches"], fetch, send, date.today())
+        check(db, pages(quick="quick" in sys.argv[1:]), fetch, send, datetime.now)
     finally:
         db.close()
 

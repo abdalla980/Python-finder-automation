@@ -4,8 +4,12 @@ searches = [
   "homepage", "internetseite", "webdesigner", "webdesign", "wordpress",
 ]
 
+# Checked every 2 minutes, the searches above only every 15 minutes.
+# 298 = "Weitere Dienstleistungen", where most leads are posted.
+quick_page = "/s-anzeige:gesuche/c298"
+
 # Ignore ads older than this.
-max_age_days = 30
+max_age_hours = 24
 
 # Kleinanzeigen category numbers to ignore. 107 = side jobs.
 skip_categories = [107]
@@ -28,7 +32,7 @@ topics = [
   'wordpress',
 ]
 
-# None of these may appear.
+# None of these may appear in the title or preview text.
 exclude = [
   # People looking for work
   '(mini|neben|wochenend)job',
@@ -55,4 +59,20 @@ exclude = [
   # Businesses for sale
   'zu verkaufen',
   'zum verkauf',
+]
+
+# Checked last, against the full text of the ad page. Keep these narrow: real
+# customers also write "(m/w/d)" or "was wir bieten" further down.
+exclude_full_text = [
+  # Jobs
+  'arbeitszeit (voll|teil)zeit',
+  '\bsuchen?\b.{0,40}(?<!keine )(?<!keine feste )(?<!nicht in )(?<!ohne )\b(fest)?anstellung\b',
+  '\bsuche eine (neue )?((voll|teil)zeit|arbeits)?stelle\b',
+  # People offering services
+  '\b(ich|wir) (baue|erstelle|gestalte|entwickle|programmiere|optimiere)n? ((?!und\b|fuer\b)[\w-]+,? ){0,3}(websites|webseiten|homepages|internetseiten|onlineshops)\b',
+  '\b(ich|wir) (baue|erstelle|gestalte|entwickle|programmiere|optimiere)n? (ihnen|ihren?|dir|deinen?|euch|euren?)\b',
+  '\b(ich|wir) unterstuetzen? (unternehmen|betriebe|firmen|selbststaendige|sie)\b.{0,25}\b(web|seo|online|digital|google)',
+  '\bmein (eigenes )?web-?design-?studio\b',
+  '\bsie (bekommen|erhalten)\b.{0,40}\bunverbindlichen? (entwurf|erstgespraech)\b',
+  'offen fuer eine kooperation',
 ]
